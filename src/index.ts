@@ -4,12 +4,14 @@ import { loadConfig } from "./config.ts";
 import { buildApp, serverDeps, stopWithBackstop } from "./wiring.ts";
 import { createServer } from "./api/server.ts";
 import { dockerDaemonFailure } from "./deploy/docker-deploy-provider.ts";
-import { errMessage } from "./util/errors.ts";
+import { errMessage, swallowAs } from "./util/errors.ts";
 import { slackAccountConfigsFromEnv, slackPluginConfigFromEnv, startSlackPlugin } from "./slack/index.ts";
 import { createSlackRuntimeReconciler } from "./surfaces/slack-runtime.ts";
 import { migrateRegisteredPgSchemas } from "./persistence/pg-pool.ts";
+import { initTelemetry, shutdownTelemetry } from "./telemetry.ts";
 
 const config = loadConfig();
+initTelemetry(config.telemetry);
 
 const built = buildApp(config);
 await migrateRegisteredPgSchemas(config.databaseUrl);
@@ -114,6 +116,7 @@ function shutdown(signal: string): void {
   server.close();
   server.closeIdleConnections();
   stopWithBackstop(built.runtime, config.shutdownDrainMs, "qm", () => server.closeAllConnections());
+  void shutdownTelemetry().catch(swallowAs("telemetry: shutdown", undefined));
 }
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));

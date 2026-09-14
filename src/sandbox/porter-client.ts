@@ -4,6 +4,7 @@ import { sleep } from "../util/async.ts";
 import { swallowAs } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { shortHash } from "../util/crypto.ts";
+import { histogram, withSpan } from "../telemetry.ts";
 import type { ExecResult } from "./sandbox.ts";
 
 const MISSING_RC = 44;
@@ -117,30 +118,40 @@ export const porterDnsLabel = (name: string): string => {
   return `${cleaned.slice(0, 56).replace(/-+$/, "") || "app"}-${shortHash(name)}`;
 };
 
+const tagAttributes = (tags: Record<string, string> | null | undefined): Record<string, string> =>
+  Object.fromEntries(Object.entries(tags ?? {}).map(([k, v]) => [`tag.${k}`, v]));
+
 export async function ensurePorterVolume(
   client: PorterClientLike,
   name: string,
 ): Promise<{ id: string; created: boolean }> {
-  try {
-    return { id: (await client.volumes.get(name)).id, created: false };
-  } catch (e) {
-    if (!(e instanceof NotFoundError)) throw e;
-    return { id: (await client.volumes.create({ name })).id, created: true };
-  }
+  return withSpan("porter.volume.ensure", { "volume.name": name }, async (span) => {
+    try {
+      return { id: (await client.volumes.get(name)).id, created: false };
+    } catch (e) {
+      if (!(e instanceof NotFoundError)) throw e;
+      span.set({ "volume.created": true });
+      return { id: (await client.volumes.create({ name })).id, created: true };
+    }
+  });
 }
 
 export async function listPorterSandboxes(
   client: PorterClientLike,
   tags: Record<string, string>,
 ): Promise<PorterSandboxLike[]> {
-  const all: PorterSandboxLike[] = [];
-  const seen = new Set<string>();
-  for (let page = 1; ; page++) {
-    const fresh = (await client.sandboxes.list({ tags, page })).filter((b) => !seen.has(b.id));
-    if (fresh.length === 0) return all;
-    for (const b of fresh) seen.add(b.id);
-    all.push(...fresh);
-  }
+  return withSpan("porter.sandbox.list", tagAttributes(tags), async (span) => {
+    const all: PorterSandboxLike[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; ; page++) {
+      const fresh = (await client.sandboxes.list({ tags, page })).filter((b) => !seen.has(b.id));
+      if (fresh.length === 0) break;
+      for (const b of fresh) seen.add(b.id);
+      all.push(...fresh);
+    }
+    span.set({ count: all.length });
+    return all;
+  });
 }
 
 const SETTLED_PHASES = new Set(["succeeded", "failed", "terminated"]);
@@ -148,39 +159,47 @@ const SETTLED_PHASES = new Set(["succeeded", "failed", "terminated"]);
 export const porterPhaseSettled = (phase: string | null): boolean => SETTLED_PHASES.has(phase ?? "");
 
 export async function retirePorterBody(sb: PorterSandboxLike, drain: boolean): Promise<void> {
-  const gone = (e: unknown): boolean => e instanceof NotFoundError;
-  if (porterPhaseSettled(sb.phase)) return;
-  try {
-    await sb.terminate();
-  } catch (e) {
-    if (gone(e)) return;
-    throw e;
-  }
-  if (!drain) return;
-  const deadline = Date.now() + RETIRE_DEADLINE_MS;
-  while (!porterPhaseSettled(sb.phase)) {
-    if (Date.now() > deadline)
-      throw new Error(`porter sandbox ${sb.id} did not terminate within ${RETIRE_DEADLINE_MS}ms`);
-    await sleep(RETIRE_POLL_MS);
+  return withSpan("porter.sandbox.retire", { "sandbox.id": sb.id, drain, ...tagAttributes(sb.tags) }, async () => {
+    const gone = (e: unknown): boolean => e instanceof NotFoundError;
+    if (porterPhaseSettled(sb.phase)) return;
     try {
-      await sb.refresh();
+      await sb.terminate();
     } catch (e) {
       if (gone(e)) return;
       throw e;
     }
-  }
+    if (!drain) return;
+    const deadline = Date.now() + RETIRE_DEADLINE_MS;
+    while (!porterPhaseSettled(sb.phase)) {
+      if (Date.now() > deadline)
+        throw new Error(`porter sandbox ${sb.id} did not terminate within ${RETIRE_DEADLINE_MS}ms`);
+      await sleep(RETIRE_POLL_MS);
+      try {
+        await sb.refresh();
+      } catch (e) {
+        if (gone(e)) return;
+        throw e;
+      }
+    }
+  });
 }
 
 export async function waitPorterRunning(name: string, sb: PorterSandboxLike): Promise<void> {
-  const deadline = Date.now() + CREATE_DEADLINE_MS;
-  while (sb.phase !== "running") {
-    if (porterPhaseSettled(sb.phase)) {
-      throw new Error(`porter sandbox ${name} entered ${sb.phase} before running`);
+  return withSpan("porter.sandbox.wait_running", { "sandbox.name": name }, async (span) => {
+    const deadline = Date.now() + CREATE_DEADLINE_MS;
+    try {
+      while (sb.phase !== "running") {
+        if (porterPhaseSettled(sb.phase)) {
+          throw new Error(`porter sandbox ${name} entered ${sb.phase} before running`);
+        }
+        if (Date.now() > deadline) throw new Error(`porter sandbox ${name} not running after ${CREATE_DEADLINE_MS}ms`);
+        if (sb.phase !== null) await sleep(CREATE_POLL_MS);
+        await sb.refresh();
+      }
+    } finally {
+      span.set({ "sandbox.phase": sb.phase ?? "unknown" });
     }
-    if (Date.now() > deadline) throw new Error(`porter sandbox ${name} not running after ${CREATE_DEADLINE_MS}ms`);
-    if (sb.phase !== null) await sleep(CREATE_POLL_MS);
-    await sb.refresh();
-  }
+  });
 }
 
 export interface PorterExec {
@@ -191,65 +210,82 @@ export interface PorterExec {
 
 export function createPorterExec(client: PorterClientLike, resolveId: (id: string) => Promise<string>): PorterExec {
   async function execRaw(id: string, script: string, timeoutSec: number): Promise<ExecResult> {
-    const wrapped = `timeout -k 5 ${timeoutSec} sh -c ${shq(script)}`;
-    const r = await client.sandboxes.raw.exec(
-      await resolveId(id),
-      { command: ["sh", "-c", wrapped] },
-      { timeoutMs: timeoutSec * 1000 + EXIT_GRACE_MS },
-    );
-    return { stdout: r.stdout, stderr: r.stderr, code: r.exit_code, timedOut: r.exit_code === 124 };
+    return withSpan("porter.exec", { "sandbox.name": id, "exec.timeout_sec": timeoutSec }, async (span) => {
+      const wrapped = `timeout -k 5 ${timeoutSec} sh -c ${shq(script)}`;
+      const started = Date.now();
+      const r = await client.sandboxes.raw.exec(
+        await resolveId(id),
+        { command: ["sh", "-c", wrapped] },
+        { timeoutMs: timeoutSec * 1000 + EXIT_GRACE_MS },
+      );
+      const timedOut = r.exit_code === 124;
+      span.set({ "exec.exit_code": r.exit_code, "exec.timed_out": timedOut });
+      histogram("porter.exec.duration_ms").record(Date.now() - started, { "exec.timed_out": timedOut });
+      return { stdout: r.stdout, stderr: r.stderr, code: r.exit_code, timedOut };
+    });
   }
 
   async function writeAbsBytes(id: string, absPath: string, data: Uint8Array): Promise<void> {
-    const part = `${absPath}.${randomUUID().slice(0, 8)}.part`;
-    const b64 = Buffer.from(data).toString("base64");
-    const mk = await execRaw(id, `mkdir -p "$(dirname ${shq(absPath)})" && : > ${shq(part)}`, 60);
-    if (mk.code !== 0) throw new Error(`porter write ${absPath}: mkdir failed (${mk.code})`);
-    try {
-      for (let i = 0; i < b64.length; i += WRITE_CHUNK_B64) {
-        const chunk = b64.slice(i, i + WRITE_CHUNK_B64);
-        const r = await execRaw(id, `printf %s ${shq(chunk)} | base64 -d >> ${shq(part)}`, 120);
-        if (r.code !== 0) throw new Error(`porter write ${absPath}: chunk ${i / WRITE_CHUNK_B64} failed (${r.code})`);
-      }
-      const fin = await execRaw(
-        id,
-        `sz=$(wc -c < ${shq(part)}) && mv -f ${shq(part)} ${shq(absPath)} && printf %s "$sz"`,
-        60,
-      );
-      const written = Number.parseInt(fin.stdout.trim(), 10);
-      if (fin.code !== 0 || written !== data.length) {
-        throw new Error(`porter write ${absPath} failed (rc=${fin.code}, ${written}/${data.length} bytes)`);
-      }
-    } catch (e) {
-      await execRaw(id, `rm -f ${shq(part)}`, 60).catch(swallowAs("porter: write part cleanup", undefined));
-      throw e;
-    }
+    return withSpan(
+      "porter.write",
+      { "sandbox.name": id, "file.path": absPath, "file.bytes": data.length },
+      async () => {
+        const part = `${absPath}.${randomUUID().slice(0, 8)}.part`;
+        const b64 = Buffer.from(data).toString("base64");
+        const mk = await execRaw(id, `mkdir -p "$(dirname ${shq(absPath)})" && : > ${shq(part)}`, 60);
+        if (mk.code !== 0) throw new Error(`porter write ${absPath}: mkdir failed (${mk.code})`);
+        try {
+          for (let i = 0; i < b64.length; i += WRITE_CHUNK_B64) {
+            const chunk = b64.slice(i, i + WRITE_CHUNK_B64);
+            const r = await execRaw(id, `printf %s ${shq(chunk)} | base64 -d >> ${shq(part)}`, 120);
+            if (r.code !== 0)
+              throw new Error(`porter write ${absPath}: chunk ${i / WRITE_CHUNK_B64} failed (${r.code})`);
+          }
+          const fin = await execRaw(
+            id,
+            `sz=$(wc -c < ${shq(part)}) && mv -f ${shq(part)} ${shq(absPath)} && printf %s "$sz"`,
+            60,
+          );
+          const written = Number.parseInt(fin.stdout.trim(), 10);
+          if (fin.code !== 0 || written !== data.length) {
+            throw new Error(`porter write ${absPath} failed (rc=${fin.code}, ${written}/${data.length} bytes)`);
+          }
+        } catch (e) {
+          await execRaw(id, `rm -f ${shq(part)}`, 60).catch(swallowAs("porter: write part cleanup", undefined));
+          throw e;
+        }
+      },
+    );
   }
 
   async function readAbsBytes(id: string, absPath: string): Promise<Uint8Array | null> {
-    const script =
-      `[ -e ${shq(absPath)} ] || exit ${MISSING_RC}; s=$(wc -c < ${shq(absPath)}); echo "$s"; ` +
-      `if [ "$s" -le ${READ_CHUNK} ]; then base64 < ${shq(absPath)}; fi`;
-    const r = await execRaw(id, script, 120);
-    if (r.code === MISSING_RC) return null;
-    if (r.code !== 0) throw new Error(`porter read ${absPath} failed (${r.code}): ${r.stderr.slice(0, 200)}`);
-    const nl = r.stdout.indexOf("\n");
-    const declared = Number.parseInt(r.stdout.slice(0, nl < 0 ? undefined : nl).trim(), 10);
-    if (!Number.isFinite(declared)) throw new Error(`porter read ${absPath}: bad size (${r.stdout.slice(0, 40)})`);
-    const parts: Buffer[] = [];
-    if (declared <= READ_CHUNK) {
-      parts.push(Buffer.from(r.stdout.slice(nl + 1).replace(/\s+/g, ""), "base64"));
-    } else {
-      for (let i = 0; i < Math.ceil(declared / READ_CHUNK); i++) {
-        const chunk = `dd if=${shq(absPath)} bs=${READ_CHUNK} skip=${i} count=1 2>/dev/null | base64`;
-        const c = await execRaw(id, chunk, 120);
-        if (c.code !== 0) throw new Error(`porter read ${absPath} chunk ${i} failed (${c.code})`);
-        parts.push(Buffer.from(c.stdout.replace(/\s+/g, ""), "base64"));
+    return withSpan("porter.read", { "sandbox.name": id, "file.path": absPath }, async (span) => {
+      const script =
+        `[ -e ${shq(absPath)} ] || exit ${MISSING_RC}; s=$(wc -c < ${shq(absPath)}); echo "$s"; ` +
+        `if [ "$s" -le ${READ_CHUNK} ]; then base64 < ${shq(absPath)}; fi`;
+      const r = await execRaw(id, script, 120);
+      span.set({ "file.found": r.code !== MISSING_RC });
+      if (r.code === MISSING_RC) return null;
+      if (r.code !== 0) throw new Error(`porter read ${absPath} failed (${r.code}): ${r.stderr.slice(0, 200)}`);
+      const nl = r.stdout.indexOf("\n");
+      const declared = Number.parseInt(r.stdout.slice(0, nl < 0 ? undefined : nl).trim(), 10);
+      if (!Number.isFinite(declared)) throw new Error(`porter read ${absPath}: bad size (${r.stdout.slice(0, 40)})`);
+      const parts: Buffer[] = [];
+      if (declared <= READ_CHUNK) {
+        parts.push(Buffer.from(r.stdout.slice(nl + 1).replace(/\s+/g, ""), "base64"));
+      } else {
+        for (let i = 0; i < Math.ceil(declared / READ_CHUNK); i++) {
+          const chunk = `dd if=${shq(absPath)} bs=${READ_CHUNK} skip=${i} count=1 2>/dev/null | base64`;
+          const c = await execRaw(id, chunk, 120);
+          if (c.code !== 0) throw new Error(`porter read ${absPath} chunk ${i} failed (${c.code})`);
+          parts.push(Buffer.from(c.stdout.replace(/\s+/g, ""), "base64"));
+        }
       }
-    }
-    const out = Buffer.concat(parts);
-    if (out.length !== declared) throw new Error(`porter read ${absPath}: truncated (${out.length}/${declared})`);
-    return out;
+      const out = Buffer.concat(parts);
+      if (out.length !== declared) throw new Error(`porter read ${absPath}: truncated (${out.length}/${declared})`);
+      span.set({ "file.bytes": out.length });
+      return out;
+    });
   }
 
   return { execRaw, writeAbsBytes, readAbsBytes };

@@ -12,6 +12,7 @@ import type { DeployProvider } from "../src/deploy/deploy-provider.ts";
 import { NotFoundError } from "porter-sandbox";
 import { scopeId } from "../src/types.ts";
 import { installFakePorter, type FakePorter } from "./support/fake-porter.ts";
+import { installRecordingTelemetry } from "./support/recording-telemetry.ts";
 
 const SERVER = [
   "const fs = require('fs');",
@@ -25,6 +26,7 @@ const SERVER = [
 
 let fake: FakePorter;
 let store: DurableMap<StoredPorterDeployBody>;
+const recording = installRecordingTelemetry();
 let provider: DeployProvider;
 let appPort: number;
 
@@ -88,9 +90,28 @@ beforeEach(async () => {
   appPort = await freePort();
   make();
 });
-after(() => {
+after(async () => {
   fake?.cleanup();
   freeListener();
+  await recording.shutdown();
+});
+
+test("apply emits a deploy span with the create, materialize, and start_app steps nested beneath it", async () => {
+  recording.reset();
+  const d = deployment("dep-otel", "otelapp");
+  await provider.apply(d, version({ "server.js": SERVER }, "node server.js"));
+  await provider.destroy(d);
+  const [apply] = recording.named("qm/porter.deploy.apply");
+  assert.ok(apply);
+  assert.equal(apply.attributes["qm/deployment.id"], "dep-otel");
+  assert.equal(apply.attributes["qm/deployment.name"], "otelapp");
+  assert.equal(typeof apply.attributes["qm/deployment.host"], "string");
+  for (const step of ["porter.sandbox.create", "porter.deploy.materialize", "porter.deploy.start_app"]) {
+    const [span] = recording.named(`qm/${step}`);
+    assert.ok(span, step);
+    assert.equal(span.parentSpanContext?.spanId, apply.spanContext().spanId, step);
+  }
+  assert.equal(recording.named("qm/porter.deploy.destroy").length, 1);
 });
 
 test("apply serves the app on a stable public domain", async () => {

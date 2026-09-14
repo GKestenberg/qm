@@ -17,6 +17,7 @@ import { parseMemoryProviderConfig, type MemoryProviderConfig } from "./memory/p
 import { sanitizeBranding } from "./resolution/branding.ts";
 import type { OrgBranding } from "./resolution/config-store.ts";
 import { validateCoreSecretEnv } from "./deployment/secret-schema.ts";
+import type { TelemetryConfig } from "./telemetry.ts";
 import { DEFAULT_CAPTURE_QUIET_MS } from "./memory/strategies/per-turn.ts";
 import { parseSecurityPosture, type SecurityPosture } from "./security/security-posture.ts";
 import { parseSharingPosture, type SharingPosture } from "./resolution/sharing-posture.ts";
@@ -183,6 +184,7 @@ export interface Config {
   awsDeploy: AwsDeployEnv;
   deployAppsDomain?: string;
   flyDeploy: FlyDeployEnv;
+  telemetry?: TelemetryConfig;
 }
 
 export function configuredModelForHarness(config: Config, harness: string): string | undefined {
@@ -527,6 +529,30 @@ function porterDeployEnv(env: NodeJS.ProcessEnv): PorterDeployEnv {
     ...(visibility ? { visibility } : {}),
     ...(env.PORTER_SANDBOX_NAME_PREFIX ? { namePrefix: env.PORTER_SANDBOX_NAME_PREFIX } : {}),
     ...(ttlSec !== undefined ? { ttlSec } : {}),
+  };
+}
+
+function otlpHeaders(value: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const pair of (value ?? "").split(",")) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    headers[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+  }
+  return headers;
+}
+
+function telemetryEnv(env: NodeJS.ProcessEnv): Pick<Config, "telemetry"> {
+  const endpoint = env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  if (!endpoint) return {};
+  const environment = env.OTEL_ENVIRONMENT?.trim();
+  return {
+    telemetry: {
+      endpoint,
+      headers: otlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS),
+      serviceName: env.OTEL_SERVICE_NAME?.trim() || "qm",
+      ...(environment ? { environment } : {}),
+    },
   };
 }
 
@@ -1407,6 +1433,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     agent37Sandbox: agent37SandboxEnv(env),
     porterSandbox: porterSandboxEnv(env),
     porterDeploy: porterDeployEnv(env),
+    ...telemetryEnv(env),
     e2bSandbox: e2bSandboxEnv(env),
     modalSandbox: modalSandboxEnv(env),
     awsDeploy: {

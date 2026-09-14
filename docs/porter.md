@@ -389,6 +389,28 @@ grep for that line rather than assuming the container's own metadata block is in
 | `PORTER_DEPLOY_VISIBILITY`                         | `public` puts a published app on public ingress; default is private                                            |
 | `PORTER_DEPLOY_TTL_SEC` / `PORTER_SANDBOX_TTL_SEC` | Reap bodies after this long                                                                                    |
 
+## Telemetry
+
+Every Porter call the core makes — provisioning and retiring bodies, each `exec`, file
+reads and writes, app deploys — is wrapped in an OpenTelemetry span, with a small set of
+metrics beside them (`porter.exec.duration_ms`, `porter.sandbox.provisions`,
+`porter.deploy.applies`). Every span name, metric name, and attribute key carries a `qm/`
+prefix. Export goes over OTLP/HTTP to whichever backend the standard variables name;
+nothing is exported until the endpoint is set:
+
+| Variable                      | Meaning                                                                                  |
+| ----------------------------- | ---------------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP base URL of the backend; `/v1/traces` and `/v1/metrics` are appended. Required |
+| `OTEL_EXPORTER_OTLP_HEADERS`  | `key=value,key=value` headers the backend needs, typically its API key                   |
+| `OTEL_SERVICE_NAME`           | `service.name` on every span and metric (default `qm`)                                   |
+| `OTEL_ENVIRONMENT`            | `deployment.environment` resource attribute, e.g. `gilad-dev`                            |
+
+Both the core and the run worker initialize the exporter at startup from the same
+variables and flush it on shutdown. Spans nest by async context, so a `porter.sandbox.run`
+shows the `porter.exec` it issued beneath it, and a `porter.deploy.apply` shows the
+`porter.sandbox.create`, `porter.sandbox.wait_running`, `porter.deploy.materialize`, and
+`porter.deploy.start_app` steps.
+
 To QA a branch against a real Porter cluster before deploying it, the dev instance takes
 the same backend:
 
