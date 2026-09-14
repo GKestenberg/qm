@@ -20,6 +20,30 @@ const productionEnv = {
   SANDBOX_BACKEND: "local",
 } as const;
 
+test("OTEL_EXPORTER_OTLP_* builds the telemetry config only when an endpoint is set", () => {
+  assert.equal(loadConfig({}).telemetry, undefined);
+  assert.equal(loadConfig({ OTEL_EXPORTER_OTLP_HEADERS: "x-api-key=k" }).telemetry, undefined);
+  assert.deepEqual(
+    loadConfig({
+      OTEL_EXPORTER_OTLP_ENDPOINT: " https://otlp.example.com ",
+      OTEL_EXPORTER_OTLP_HEADERS: "x-api-key=k, authorization=Bearer a=b ,broken",
+      OTEL_SERVICE_NAME: "qm-core",
+      OTEL_ENVIRONMENT: "gilad-dev",
+    }).telemetry,
+    {
+      endpoint: "https://otlp.example.com",
+      headers: { "x-api-key": "k", authorization: "Bearer a=b" },
+      serviceName: "qm-core",
+      environment: "gilad-dev",
+    },
+  );
+  assert.deepEqual(loadConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318" }).telemetry, {
+    endpoint: "http://collector:4318",
+    headers: {},
+    serviceName: "qm",
+  });
+});
+
 test("ORG_BRAND_* parses into a validated branding default", () => {
   assert.equal(loadConfig({}).brandingDefault, undefined);
   assert.deepEqual(

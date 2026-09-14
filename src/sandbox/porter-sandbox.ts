@@ -17,6 +17,7 @@ import {
   type PorterClientLike,
   type PorterSandboxLike,
 } from "./porter-client.ts";
+import { counter, withSpan } from "../telemetry.ts";
 import { shq } from "../util/shell.ts";
 import { nonInteractiveShellPrefix, DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
@@ -130,8 +131,8 @@ export function createPorterSandbox(workspace: WorkspaceStore, opts: PorterSandb
     kind: "scope" | "scratch" = "scope",
   ): Promise<BodyEntry> {
     const name = bodyName(slug);
-    const sb = await client.sandboxes
-      .create({
+    const sb = await withSpan("porter.sandbox.create", { "sandbox.name": name, "sandbox.image": image, kind }, () =>
+      client.sandboxes.create({
         image,
         name,
         command: ["sleep", "infinity"],
@@ -139,16 +140,16 @@ export function createPorterSandbox(workspace: WorkspaceStore, opts: PorterSandb
         ...(volume ? { volume_mounts: { [volume.mountPath]: volume.id } } : {}),
         ...(egressMode === "proxy" && egressProxyHost ? { egress: { allowed_destinations: [egressProxyHost] } } : {}),
         ttl_seconds: ttlSec,
-      })
-      .catch((e) => {
-        if (errMessage(e).includes("egress restriction is not available")) {
-          throw new Error(
-            `porter sandbox ${name}: PORTER_SANDBOX_EGRESS_PROXY_URL is set but this cluster has egress restriction turned off, so Porter refuses to create the body at all — enable it on the cluster's sandbox-api system application or unset the proxy URL (docs/porter.md) (${errMessage(e)})`,
-            { cause: e },
-          );
-        }
-        throw e;
-      });
+      }),
+    ).catch((e) => {
+      if (errMessage(e).includes("egress restriction is not available")) {
+        throw new Error(
+          `porter sandbox ${name}: PORTER_SANDBOX_EGRESS_PROXY_URL is set but this cluster has egress restriction turned off, so Porter refuses to create the body at all — enable it on the cluster's sandbox-api system application or unset the proxy URL (docs/porter.md) (${errMessage(e)})`,
+          { cause: e },
+        );
+      }
+      throw e;
+    });
     try {
       await waitPorterRunning(name, sb);
     } catch (e) {
@@ -289,75 +290,89 @@ export function createPorterSandbox(workspace: WorkspaceStore, opts: PorterSandb
       const writable = layers.find((l) => l.mode === "rw") ?? layers[0];
       const scope = writable?.scopeId ?? "default";
       const forceEgress = !!egressProxyHost && !!provOpts?.egressToken;
-      let name: string;
-      let coldStart: boolean;
-      if (scratch) {
-        ({ name, coldStart } = await ensureScratch(scratch.key, forceEgress ? "proxy" : "open"));
-      } else {
-        ({ name, coldStart } = await ensureScopeBody(scope, forceEgress ? "proxy" : "open", provOpts?.onStatus));
-      }
+      return withSpan(
+        "porter.sandbox.provision",
+        { scope, scratch: !!scratch, "sandbox.egress": forceEgress ? "proxy" : "open", layers: layers.length },
+        async (span) => {
+          let name: string;
+          let coldStart: boolean;
+          if (scratch) {
+            ({ name, coldStart } = await ensureScratch(scratch.key, forceEgress ? "proxy" : "open"));
+          } else {
+            ({ name, coldStart } = await ensureScopeBody(scope, forceEgress ? "proxy" : "open", provOpts?.onStatus));
+          }
+          span.set({ "sandbox.name": name, cold_start: coldStart });
+          counter("porter.sandbox.provisions").add(1, { cold_start: coldStart, scratch: !!scratch });
 
-      const turnEnv = Object.fromEntries(
-        Object.entries(provOpts?.env ?? {}).filter(([k]) => !DROPPED_PROXY_ENV.has(k)),
+          const turnEnv = Object.fromEntries(
+            Object.entries(provOpts?.env ?? {}).filter(([k]) => !DROPPED_PROXY_ENV.has(k)),
+          );
+          const env = {
+            ...turnEnv,
+            ...(forceEgress ? forceThroughProxyEnv(opts.egressProxyUrl!, provOpts!.egressToken!) : {}),
+          };
+          const handle: SandboxHandle = {
+            id: name,
+            rootDir: workspaceDir,
+            homeDir,
+            coldStart,
+            ...(scratch ? { scratch: true } : {}),
+            ...(Object.keys(env).length ? { env } : {}),
+          };
+
+          try {
+            const credLinks = scratch ? "" : ` && ${ephemeralCredLinkScript(homeDir, opts.credentialPaths ?? [])}`;
+            const prep = await execRaw(name, `mkdir -p ${shq(workspaceDir)}${credLinks}`, 60);
+            if (prep.code !== 0)
+              throw new Error(`porter provision prep failed: ${(prep.stderr || prep.stdout).slice(0, 200)}`);
+
+            await materializeRoLayers(
+              workspace,
+              layers,
+              handle,
+              {
+                readFile: (h, rel) => sandbox.readFile(h, rel),
+                writeFileBytes: (h, rel, data) => sandbox.writeFileBytes(h, rel, data),
+                exec: (script, t) => execRaw(name, script, t),
+              },
+              { manifest: RO_LAYERS_MANIFEST, tar: RO_LAYERS_TAR, label: "porter" },
+            );
+
+            return handle;
+          } catch (err) {
+            await sandbox
+              .teardown(handle)
+              .catch(swallowAs("porter-sandbox: teardown after failed provision", undefined));
+            throw err;
+          }
+        },
       );
-      const env = {
-        ...turnEnv,
-        ...(forceEgress ? forceThroughProxyEnv(opts.egressProxyUrl!, provOpts!.egressToken!) : {}),
-      };
-      const handle: SandboxHandle = {
-        id: name,
-        rootDir: workspaceDir,
-        homeDir,
-        coldStart,
-        ...(scratch ? { scratch: true } : {}),
-        ...(Object.keys(env).length ? { env } : {}),
-      };
-
-      try {
-        const credLinks = scratch ? "" : ` && ${ephemeralCredLinkScript(homeDir, opts.credentialPaths ?? [])}`;
-        const prep = await execRaw(name, `mkdir -p ${shq(workspaceDir)}${credLinks}`, 60);
-        if (prep.code !== 0)
-          throw new Error(`porter provision prep failed: ${(prep.stderr || prep.stdout).slice(0, 200)}`);
-
-        await materializeRoLayers(
-          workspace,
-          layers,
-          handle,
-          {
-            readFile: (h, rel) => sandbox.readFile(h, rel),
-            writeFileBytes: (h, rel, data) => sandbox.writeFileBytes(h, rel, data),
-            exec: (script, t) => execRaw(name, script, t),
-          },
-          { manifest: RO_LAYERS_MANIFEST, tar: RO_LAYERS_TAR, label: "porter" },
-        );
-
-        return handle;
-      } catch (err) {
-        await sandbox.teardown(handle).catch(swallowAs("porter-sandbox: teardown after failed provision", undefined));
-        throw err;
-      }
     },
 
     async run(handle, command, execOpts?: ExecOptions): Promise<ExecResult> {
-      const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
-      const exports = Object.entries(handle.env ?? {})
-        .map(([k, v]) => `export ${k}=${shq(v)}`)
-        .join("; ");
-      const script = `${nonInteractiveShellPrefix()}${exports ? exports + "; " : ""}cd ${handle.rootDir} 2>/dev/null; ${command}`;
-      const signal = execOpts?.signal;
-      if (!signal) return execRaw(handle.id, script, timeoutSec);
-      const killUid = randomUUID();
-      const fireKill = () => {
-        execRaw(handle.id, killScript(killUid), 15).catch(swallowAs("porter-sandbox: kill in-flight exec", undefined));
-      };
-      const onAbort = () => fireKill();
-      signal.addEventListener("abort", onAbort, { once: true });
-      try {
-        signal.throwIfAborted();
-        return await execRaw(handle.id, killableScript(script, killUid), timeoutSec);
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+      return withSpan("porter.sandbox.run", { "sandbox.name": handle.id }, async () => {
+        const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
+        const exports = Object.entries(handle.env ?? {})
+          .map(([k, v]) => `export ${k}=${shq(v)}`)
+          .join("; ");
+        const script = `${nonInteractiveShellPrefix()}${exports ? exports + "; " : ""}cd ${handle.rootDir} 2>/dev/null; ${command}`;
+        const signal = execOpts?.signal;
+        if (!signal) return execRaw(handle.id, script, timeoutSec);
+        const killUid = randomUUID();
+        const fireKill = () => {
+          execRaw(handle.id, killScript(killUid), 15).catch(
+            swallowAs("porter-sandbox: kill in-flight exec", undefined),
+          );
+        };
+        const onAbort = () => fireKill();
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          signal.throwIfAborted();
+          return await execRaw(handle.id, killableScript(script, killUid), timeoutSec);
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      });
     },
 
     async writeFileBytes(handle, relPath, data): Promise<void> {
@@ -377,94 +392,106 @@ export function createPorterSandbox(workspace: WorkspaceStore, opts: PorterSandb
     exportFiles: execExport.exportFiles,
 
     async computerStatus(scopeId: string): Promise<ComputerStatus> {
-      const slug = porterScopeSlug(prefix, scopeId);
-      let machine = "no computer";
-      let name: string | undefined;
-      try {
-        const found = await listPorterSandboxes(client, { [SCOPE_TAG]: slug });
-        const live = found.find((b) => b.phase === "running") ?? found.find((b) => !porterPhaseSettled(b.phase));
-        if (live) {
-          machine = live.phase ?? "unknown";
-          if (machine === "running") name = (await live.refresh()).name;
-        }
-      } catch (e) {
-        machine = `check failed: ${errMessage(e)}`;
-      }
-      let guestResponsive = false;
-      if (name) {
+      return withSpan("porter.sandbox.status", { scope: scopeId }, async (span) => {
+        const slug = porterScopeSlug(prefix, scopeId);
+        let machine = "no computer";
+        let name: string | undefined;
         try {
-          guestResponsive = (await execRaw(name, "true", GUEST_PROBE_TIMEOUT_SEC)).code === 0;
+          const found = await listPorterSandboxes(client, { [SCOPE_TAG]: slug });
+          const live = found.find((b) => b.phase === "running") ?? found.find((b) => !porterPhaseSettled(b.phase));
+          if (live) {
+            machine = live.phase ?? "unknown";
+            if (machine === "running") name = (await live.refresh()).name;
+          }
         } catch (e) {
-          void e;
+          machine = `check failed: ${errMessage(e)}`;
         }
-      }
-      return { machine, guestResponsive };
+        let guestResponsive = false;
+        if (name) {
+          try {
+            guestResponsive = (await execRaw(name, "true", GUEST_PROBE_TIMEOUT_SEC)).code === 0;
+          } catch (e) {
+            void e;
+          }
+        }
+        span.set({ machine, guest_responsive: guestResponsive });
+        return { machine, guestResponsive };
+      });
     },
 
     async restartComputer(scopeId: string): Promise<void> {
       const slug = porterScopeSlug(prefix, scopeId);
-      return provisionQueue(scopeId, () =>
-        advisoryLock.withLock(`porter-provision:${scopeId}`, async () => {
-          const found = await listPorterSandboxes(client, { [SCOPE_TAG]: slug });
-          const live = found.filter((b) => !porterPhaseSettled(b.phase));
-          const egressMode = live.some((b) => b.tags?.[EGRESS_TAG] === "proxy") ? "proxy" : "open";
-          bodies.delete(slug);
-          for (const b of live) await retirePorterBody(b, true);
-          const volume = await ensurePorterVolume(client, `${slug}-home`);
-          const ref = await createBody(slug, egressMode, { mountPath: homeDir, id: volume.id });
-          scopeByBody.set(ref.name, scopeId);
-        }),
+      return withSpan("porter.sandbox.restart", { scope: scopeId }, () =>
+        provisionQueue(scopeId, () =>
+          advisoryLock.withLock(`porter-provision:${scopeId}`, async () => {
+            const found = await listPorterSandboxes(client, { [SCOPE_TAG]: slug });
+            const live = found.filter((b) => !porterPhaseSettled(b.phase));
+            const egressMode = live.some((b) => b.tags?.[EGRESS_TAG] === "proxy") ? "proxy" : "open";
+            bodies.delete(slug);
+            for (const b of live) await retirePorterBody(b, true);
+            const volume = await ensurePorterVolume(client, `${slug}-home`);
+            const ref = await createBody(slug, egressMode, { mountPath: homeDir, id: volume.id });
+            scopeByBody.set(ref.name, scopeId);
+          }),
+        ),
       );
     },
 
     async teardown(handle, tdOpts?: TeardownOptions): Promise<void> {
-      if (handle.scratch) {
-        const slug = scratchSlugByName.get(handle.id) ?? handle.id;
-        return provisionQueue(`scratch:${slug}`, async () => {
-          const remaining = (activeScratch.get(slug) ?? 1) - 1;
-          if (remaining > 0) {
-            activeScratch.set(slug, remaining);
-            return;
+      return withSpan(
+        "porter.sandbox.teardown",
+        { "sandbox.name": handle.id, scratch: !!handle.scratch, destroy: !!tdOpts?.destroy },
+        async () => {
+          if (handle.scratch) {
+            const slug = scratchSlugByName.get(handle.id) ?? handle.id;
+            return provisionQueue(`scratch:${slug}`, async () => {
+              const remaining = (activeScratch.get(slug) ?? 1) - 1;
+              if (remaining > 0) {
+                activeScratch.set(slug, remaining);
+                return;
+              }
+              activeScratch.delete(slug);
+              const ref = bodies.get(slug);
+              bodies.delete(slug);
+              const target =
+                ref?.sb ??
+                (await client.sandboxes.get(handle.id).catch((e) => {
+                  if (e instanceof NotFoundError) return null;
+                  throw e;
+                }));
+              if (!target) return;
+              if (tdOpts?.destroy) await retirePorterBody(target, false);
+              else
+                await retirePorterBody(target, false).catch(swallowAs("porter-sandbox: scratch terminate", undefined));
+            });
           }
-          activeScratch.delete(slug);
-          const ref = bodies.get(slug);
-          bodies.delete(slug);
-          const target =
-            ref?.sb ??
-            (await client.sandboxes.get(handle.id).catch((e) => {
-              if (e instanceof NotFoundError) return null;
-              throw e;
-            }));
-          if (!target) return;
-          if (tdOpts?.destroy) await retirePorterBody(target, false);
-          else await retirePorterBody(target, false).catch(swallowAs("porter-sandbox: scratch terminate", undefined));
-        });
-      }
-      if (!tdOpts?.destroy) return;
-      const scope = scopeByBody.get(handle.id) ?? handle.scopeId;
-      return provisionQueue(scope ?? handle.id, async () => {
-        const cachedSlug = scope ? porterScopeSlug(prefix, scope) : undefined;
-        const ref = cachedSlug ? bodies.get(cachedSlug) : undefined;
-        if (cachedSlug) bodies.delete(cachedSlug);
-        try {
-          const target =
-            ref?.sb ??
-            (await client.sandboxes.get(handle.id).catch((e) => {
-              if (e instanceof NotFoundError) return null;
-              throw e;
-            }));
-          const slug = target?.tags?.[SCOPE_TAG] ?? cachedSlug;
-          if (target) await retirePorterBody(target, true);
-          if (slug) await client.volumes.delete(`${slug}-home`);
-        } catch (e) {
-          opts.onError?.({
-            category: "sandbox_teardown",
-            code: "porter_destroy_failed",
-            message: errMessage(e),
-            ...(scope ? { scopeLabel: scope } : {}),
+          if (!tdOpts?.destroy) return;
+          const scope = scopeByBody.get(handle.id) ?? handle.scopeId;
+          return provisionQueue(scope ?? handle.id, async () => {
+            const cachedSlug = scope ? porterScopeSlug(prefix, scope) : undefined;
+            const ref = cachedSlug ? bodies.get(cachedSlug) : undefined;
+            if (cachedSlug) bodies.delete(cachedSlug);
+            try {
+              const target =
+                ref?.sb ??
+                (await client.sandboxes.get(handle.id).catch((e) => {
+                  if (e instanceof NotFoundError) return null;
+                  throw e;
+                }));
+              const slug = target?.tags?.[SCOPE_TAG] ?? cachedSlug;
+              if (target) await retirePorterBody(target, true);
+              if (slug) await client.volumes.delete(`${slug}-home`);
+            } catch (e) {
+              opts.onError?.({
+                category: "sandbox_teardown",
+                code: "porter_destroy_failed",
+                message: errMessage(e),
+                ...(scope ? { scopeLabel: scope } : {}),
+              });
+            }
           });
-        }
-      });
+        },
+      );
     },
   };
 

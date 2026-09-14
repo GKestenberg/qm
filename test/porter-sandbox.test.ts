@@ -11,10 +11,12 @@ import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
 import { supportsProcessSessions } from "../src/sandbox/sandbox.ts";
 import { scopeId } from "../src/types.ts";
 import { installFakePorter, type FakePorter } from "./support/fake-porter.ts";
+import { installRecordingTelemetry } from "./support/recording-telemetry.ts";
 import type { Sandbox } from "../src/sandbox/sandbox.ts";
 
 let fake: FakePorter;
 let sandbox: Sandbox;
+const recording = installRecordingTelemetry();
 const scope = scopeId("personal", "tester");
 const layers = [{ scopeId: scope, mountPath: "/", mode: "rw" as const }];
 const slug = porterScopeSlug("qmt", scope);
@@ -31,7 +33,34 @@ beforeEach(() => {
   fake = installFakePorter();
   sandbox = make();
 });
-after(() => fake?.cleanup());
+after(async () => {
+  fake?.cleanup();
+  await recording.shutdown();
+});
+
+test("provision, run, and teardown emit prefixed spans with the porter calls nested beneath them", async () => {
+  recording.reset();
+  const h = await sandbox.provision(layers);
+  await sandbox.run(h, "exit 2");
+  await sandbox.teardown(h, { destroy: true });
+  const [provision] = recording.named("qm/porter.sandbox.provision");
+  assert.ok(provision);
+  assert.equal(provision.attributes["qm/cold_start"], true);
+  assert.equal(provision.attributes["qm/scope"], scope);
+  const [create] = recording.named("qm/porter.sandbox.create");
+  assert.equal(create?.parentSpanContext?.spanId, provision.spanContext().spanId);
+  assert.equal(create?.attributes["qm/sandbox.name"], provision.attributes["qm/sandbox.name"]);
+  const [run] = recording.named("qm/porter.sandbox.run");
+  const execs = recording
+    .named("qm/porter.exec")
+    .filter((e) => e.parentSpanContext?.spanId === run?.spanContext().spanId);
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0]?.attributes["qm/exec.exit_code"], 2);
+  const [teardown] = recording.named("qm/porter.sandbox.teardown");
+  assert.equal(teardown?.attributes["qm/destroy"], true);
+  const [retire] = recording.named("qm/porter.sandbox.retire");
+  assert.equal(retire?.parentSpanContext?.spanId, teardown?.spanContext().spanId);
+});
 
 test("provision runs commands with env and cwd", async () => {
   const h = await sandbox.provision(layers, { env: { MY_VAR: "v1" } });

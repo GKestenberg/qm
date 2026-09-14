@@ -16,6 +16,7 @@ import {
   type PorterClientLike,
   type PorterSandboxLike,
 } from "../sandbox/porter-client.ts";
+import { counter, withSpan } from "../telemetry.ts";
 import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
 import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
@@ -98,6 +99,10 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
 
   const serialized = <T>(d: Deployment, fn: () => Promise<T>): Promise<T> =>
     queue(d.id, () => advisoryLock.withLock(`porter-deploy:${d.id}`, fn));
+  const deploymentAttributes = (d: Deployment): Record<string, string> => ({
+    "deployment.id": d.id,
+    ...(d.name ? { "deployment.name": d.name } : {}),
+  });
 
   async function liveBodies(d: Deployment): Promise<PorterSandboxLike[]> {
     const found = await listPorterSandboxes(client, { [DEPLOY_TAG]: d.id });
@@ -114,26 +119,30 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
   }
 
   async function materialize(sandboxId: string, version: DeploymentVersion): Promise<void> {
-    const write = (abs: string, data: Uint8Array) => writeAbsBytes(sandboxId, abs, data);
-    await writeTree(write, APP_DIR, version.snapshotDir);
-    if (version.homeDir) await writeTree(write, HOME_DIR, version.homeDir);
+    return withSpan("porter.deploy.materialize", { "sandbox.id": sandboxId }, async () => {
+      const write = (abs: string, data: Uint8Array) => writeAbsBytes(sandboxId, abs, data);
+      await writeTree(write, APP_DIR, version.snapshotDir);
+      if (version.homeDir) await writeTree(write, HOME_DIR, version.homeDir);
+    });
   }
 
   async function startApp(sandboxId: string, version: DeploymentVersion): Promise<void> {
-    const inner = `cd ${shq(APP_DIR)}; ${version.entrypoint}`;
-    const launch = `sh -c ${shq(inner)} < /dev/null > ${shq(LOG_PATH)} 2>&1 & echo $! > ${shq(PID_PATH)}`;
-    const script = [
-      `mkdir -p ${shq(APP_DIR)} ${shq(DATA_DIR)}`,
-      `export HOME=${shq(HOME_DIR)} PORT=${appPort} DATA_DIR=${shq(DATA_DIR)}`,
-      `if command -v setsid >/dev/null 2>&1; then setsid ${launch}; else ${launch}; fi`,
-    ].join("; ");
-    const r = await execRaw(sandboxId, script, APP_START_EXEC_TIMEOUT_SEC);
-    if (r.code !== 0) throw new Error(`porter deploy app start failed: ${r.stderr.slice(0, 300)}`);
-    await waitAppReady((script, timeoutSec) => execRaw(sandboxId, script, timeoutSec), {
-      appPort,
-      windowSec: readyWindowSec,
-      pidPath: PID_PATH,
-      logPath: LOG_PATH,
+    return withSpan("porter.deploy.start_app", { "sandbox.id": sandboxId }, async () => {
+      const inner = `cd ${shq(APP_DIR)}; ${version.entrypoint}`;
+      const launch = `sh -c ${shq(inner)} < /dev/null > ${shq(LOG_PATH)} 2>&1 & echo $! > ${shq(PID_PATH)}`;
+      const script = [
+        `mkdir -p ${shq(APP_DIR)} ${shq(DATA_DIR)}`,
+        `export HOME=${shq(HOME_DIR)} PORT=${appPort} DATA_DIR=${shq(DATA_DIR)}`,
+        `if command -v setsid >/dev/null 2>&1; then setsid ${launch}; else ${launch}; fi`,
+      ].join("; ");
+      const r = await execRaw(sandboxId, script, APP_START_EXEC_TIMEOUT_SEC);
+      if (r.code !== 0) throw new Error(`porter deploy app start failed: ${r.stderr.slice(0, 300)}`);
+      await waitAppReady((script, timeoutSec) => execRaw(sandboxId, script, timeoutSec), {
+        appPort,
+        windowSec: readyWindowSec,
+        pidPath: PID_PATH,
+        logPath: LOG_PATH,
+      });
     });
   }
 
@@ -153,24 +162,28 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
     profile: { managedScaleToZero: false, dataDir: DATA_DIR },
 
     apply: (d, version) =>
-      serialized(d, async () => {
-        resolveCache.delete(d.id);
-        const { id: volumeId } = await ensurePorterVolume(client, volumeName(d));
-        await retireBodies(d, true);
-        await store.delete(d.id).catch((e) => swallow("porter-deploy: clear stale pointer", e));
-        const name = `${baseName(d)}-${randomUUID().slice(0, 5)}`;
-        const sb = await client.sandboxes
-          .create({
-            image,
-            name,
-            command: ["sleep", "infinity"],
-            tags: { [KIND_TAG]: "app", [DEPLOY_TAG]: d.id },
-            env: appEnv(version),
-            volume_mounts: { [DATA_DIR]: volumeId },
-            networking: [{ port: appPort, ...(domainOf(d) ? { domains: [{ domain: domainOf(d), visibility }] } : {}) }],
-            ...(opts.ttlSec ? { ttl_seconds: opts.ttlSec } : {}),
-          })
-          .catch((e) => {
+      withSpan("porter.deploy.apply", deploymentAttributes(d), (span) =>
+        serialized(d, async () => {
+          resolveCache.delete(d.id);
+          const { id: volumeId } = await ensurePorterVolume(client, volumeName(d));
+          await retireBodies(d, true);
+          await store.delete(d.id).catch((e) => swallow("porter-deploy: clear stale pointer", e));
+          const name = `${baseName(d)}-${randomUUID().slice(0, 5)}`;
+          span.set({ "sandbox.name": name });
+          const sb = await withSpan("porter.sandbox.create", { "sandbox.name": name, "sandbox.image": image }, () =>
+            client.sandboxes.create({
+              image,
+              name,
+              command: ["sleep", "infinity"],
+              tags: { [KIND_TAG]: "app", [DEPLOY_TAG]: d.id },
+              env: appEnv(version),
+              volume_mounts: { [DATA_DIR]: volumeId },
+              networking: [
+                { port: appPort, ...(domainOf(d) ? { domains: [{ domain: domainOf(d), visibility }] } : {}) },
+              ],
+              ...(opts.ttlSec ? { ttl_seconds: opts.ttlSec } : {}),
+            }),
+          ).catch((e) => {
             if (errMessage(e).includes("sandbox ingress")) {
               throw new Error(
                 `porter deploy ${d.id}: the cluster refused the app's ${visibility} domain because sandbox ingress is not enabled — turn it on for this cluster (docs/porter.md), then point PORTER_DEPLOY_APPS_DOMAIN's wildcard DNS record at it (${errMessage(e)})`,
@@ -179,23 +192,27 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
             }
             throw e;
           });
-        try {
-          await waitPorterRunning(name, sb);
-          const host = (await sb.refresh()).host || domainOf(d);
-          if (!host) {
-            throw new Error(
-              `porter deploy ${d.id}: the cluster named no host for the app — its sandbox ingress has no root domain, so set PORTER_DEPLOY_APPS_DOMAIN to a domain whose wildcard resolves to that ingress (docs/porter.md)`,
-            );
+          span.set({ "sandbox.id": sb.id });
+          try {
+            await waitPorterRunning(name, sb);
+            const host = (await sb.refresh()).host || domainOf(d);
+            if (!host) {
+              throw new Error(
+                `porter deploy ${d.id}: the cluster named no host for the app — its sandbox ingress has no root domain, so set PORTER_DEPLOY_APPS_DOMAIN to a domain whose wildcard resolves to that ingress (docs/porter.md)`,
+              );
+            }
+            span.set({ "deployment.host": host });
+            await materialize(sb.id, version);
+            await startApp(sb.id, version);
+            await store.put(d.id, { deploymentId: d.id, sandboxId: sb.id, name, host, createdAtMs: Date.now() });
+            counter("porter.deploy.applies").add(1);
+            return endpointOf(host);
+          } catch (e) {
+            await sb.terminate().catch((err) => swallow("porter-deploy: abandon failed body", err));
+            throw e;
           }
-          await materialize(sb.id, version);
-          await startApp(sb.id, version);
-          await store.put(d.id, { deploymentId: d.id, sandboxId: sb.id, name, host, createdAtMs: Date.now() });
-          return endpointOf(host);
-        } catch (e) {
-          await sb.terminate().catch((err) => swallow("porter-deploy: abandon failed body", err));
-          throw e;
-        }
-      }),
+        }),
+      ),
 
     async resolveEndpoint(d): Promise<DeployEndpoint | null> {
       const cached = resolveCache.get(d.id);
@@ -211,18 +228,27 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
     },
 
     async logs(d, logOpts): Promise<string | null> {
-      const stored = await liveStored(d);
-      if (!stored) return null;
-      const lines = Math.max(1, Math.min(2000, Math.floor(logOpts.tailLines)));
-      const r = await execRaw(stored.sandboxId, `tail -n ${lines} ${shq(LOG_PATH)} 2>/dev/null || true`, 30);
-      return r.stdout;
+      return withSpan(
+        "porter.deploy.logs",
+        { ...deploymentAttributes(d), tail_lines: logOpts.tailLines },
+        async (span) => {
+          const stored = await liveStored(d);
+          span.set({ "sandbox.live": !!stored });
+          if (!stored) return null;
+          const lines = Math.max(1, Math.min(2000, Math.floor(logOpts.tailLines)));
+          const r = await execRaw(stored.sandboxId, `tail -n ${lines} ${shq(LOG_PATH)} 2>/dev/null || true`, 30);
+          return r.stdout;
+        },
+      );
     },
 
     destroy: (d) =>
-      serialized(d, async () => {
-        resolveCache.delete(d.id);
-        await retireBodies(d, false);
-        await store.delete(d.id).catch((e) => swallow("porter-deploy: destroy clear pointer", e));
-      }),
+      withSpan("porter.deploy.destroy", deploymentAttributes(d), () =>
+        serialized(d, async () => {
+          resolveCache.delete(d.id);
+          await retireBodies(d, false);
+          await store.delete(d.id).catch((e) => swallow("porter-deploy: destroy clear pointer", e));
+        }),
+      ),
   };
 }
